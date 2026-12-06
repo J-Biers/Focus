@@ -1,0 +1,15 @@
+# Focus blocklist: one domain per line. `#` starts a comment.
+# A www. variant is blocked automatically. Other subdomains (m., old., ...)
+# need their own line, because /etc/hosts has no wildcards.
+#
+# Edit with `focus add <domain>` / `focus remove <domain>`, or by hand.
+
+youtube.com
+m.youtube.com
+reddit.com
+old.reddit.com
+x.com
+twitter.com
+instagram.com
+facebook.com
+tiktok.com

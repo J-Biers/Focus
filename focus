@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""focus: block distracting websites via /etc/hosts.
+
+  focus on [DURATION]     start blocking (e.g. `focus on 90m`, `focus on 1h30m`)
+  focus off               stop blocking (asks you to slow down first)
+  focus add DOMAIN...     add sites to the blocklist
+  focus remove DOMAIN...  remove sites from the blocklist
+  focus list              show the blocklist
+  focus edit              open the blocklist in a text editor
+  focus status            show what Focus is doing
+  focus quit              stop the Focus service (stays off until `focus start`)
+  focus start             start the Focus service again
+  focus restart           restart the Focus service
+  focus certs             regenerate the HTTPS certificate for the block page
+  focus uninstall         remove Focus from this Mac
+"""
+
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import focuslib as fl  # noqa: E402
+
+BOLD = "\033[1m" if sys.stdout.isatty() else ""
+DIM = "\033[2m" if sys.stdout.isatty() else ""
+RED = "\033[31m" if sys.stdout.isatty() else ""
+GREEN = "\033[32m" if sys.stdout.isatty() else ""
+YELLOW = "\033[33m" if sys.stdout.isatty() else ""
+RESET = "\033[0m" if sys.stdout.isatty() else ""
+
+
+def die(msg, code=1):
+    print(f"{RED}focus: {msg}{RESET}", file=sys.stderr)
+    sys.exit(code)
+
+
+def require_friction(reason):
+    try:
+        fl.friction(reason)
+    except fl.FrictionCancelled as e:
+        die(str(e))
+
+
+def sudo(*args, check=True, quiet=False):
+    kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {}
+    proc = subprocess.run(["sudo", *args], **kw)
+    if check and proc.returncode != 0:
+        die(f"command failed: sudo {' '.join(args)}")
+    return proc.returncode
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+
+def read_blocklist_text():
+    try:
+        with open(fl.blocklist_path(), encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def write_blocklist_text(text):
+    fl.atomic_write(fl.blocklist_path(), text)
+
+
+def refresh_cert(force=False, quiet=False):
+    domains = fl.read_blocklist()
+    if not force and not fl.cert_is_stale(domains):
+        return True
+    ok, msg = fl.generate_cert(domains)
+    if not quiet or not ok:
+        color = GREEN if ok else YELLOW
+        print(f"{color}HTTPS: {msg}{RESET}" if ok else
+              f"{YELLOW}HTTPS certificate not updated: {msg}{RESET}")
+    return ok
+
+
+def hosts_text():
+    try:
+        # surrogateescape: like the daemon, cope with non-UTF-8 bytes.
+        with open(fl.HOSTS_PATH, encoding="utf-8", errors="surrogateescape") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def hosts_in_sync(state=None):
+    state = state or fl.load_state()
+    current = fl.extract_block(hosts_text())
+    if fl.is_blocking(state):
+        domains = fl.read_blocklist()
+        return current == (fl.render_block(domains) if domains else "")
+    return current == ""
+
+
+def wait_for(pred, timeout=6.0, interval=0.25):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(interval)
+    return pred()
+
+
+def service_state():
+    """'running' | 'quit' | 'down' | 'not-installed', plus the health dict."""
+    h = fl.health()
+    if h:
+        return "running", h
+    if not os.path.exists(fl.PLIST_PATH):
+        return "not-installed", None
+    if fl.launchctl_disabled():
+        return "quit", None
+    return "down", None
+
+
+def warn_if_service_not_running():
+    st, _ = service_state()
+    msgs = {
+        "quit": "The Focus service is stopped, so nothing will be blocked. Run `focus start`.",
+        "down": "The Focus service isn't responding. Try `focus restart`, or see /var/log/focus.log.",
+        "not-installed": "The Focus service isn't installed. Run ./install.sh in the Focus repo.",
+    }
+    if st in msgs:
+        print(f"{YELLOW}⚠ {msgs[st]}{RESET}")
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+def cmd_on(args):
+    now = time.time()
+    until = None
+    if args:
+        try:
+            until = now + fl.parse_duration("".join(args))
+        except ValueError as e:
+            die(str(e))
+    state = fl.load_state()
+    if fl.is_shortening(state, until, now):
+        cur = state.get("until")
+        cur_desc = f"ends at {fl.format_clock(cur)}" if cur else "has no end time"
+        require_friction(f"Your current session {cur_desc}. Ending it earlier counts as turning Focus off.")
+    if not fl.read_blocklist():
+        print(f"{YELLOW}Your blocklist is empty. Add sites with `focus add youtube.com`.{RESET}")
+    refresh_cert(quiet=True)
+    started = state.get("started") if fl.is_blocking(state, now) and state.get("started") else now
+    fl.save_state({"active": True, "until": until, "started": started})
+    running = warn_if_service_not_running()
+    if running:
+        wait_for(hosts_in_sync)
+    if until:
+        print(f"{GREEN}🎯 Focus on until {fl.format_clock(until)} "
+              f"({fl.format_remaining(until - now)}).{RESET}")
+    else:
+        print(f"{GREEN}🎯 Focus on (no end time). `focus off` to stop.{RESET}")
+
+
+def cmd_off(_args):
+    state = fl.load_state()
+    if not fl.is_blocking(state):
+        if state.get("active"):
+            fl.save_state(dict(fl.DEFAULT_STATE))
+        print("Focus is already off.")
+        return
+    require_friction("You're about to turn off blocking.")
+    fl.save_state(dict(fl.DEFAULT_STATE))
+    if service_state()[0] == "running":
+        wait_for(hosts_in_sync)
+    print("Focus off. Sites may take a few seconds to load (browser DNS caches).")
+
+
+def parse_domain_args(args):
+    if not args:
+        die("give at least one domain, e.g. `focus add youtube.com`")
+    out = []
+    for a in args:
+        d = fl.normalize_domain(a)
+        if not d:
+            die(f"not a valid domain: {a!r}")
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def cmd_add(args):
+    domains = parse_domain_args(args)
+    text, added = fl.blocklist_add(read_blocklist_text(), domains)
+    skipped = [d for d in domains if d not in added]
+    if added:
+        write_blocklist_text(text)
+        print(f"Added: {', '.join(added)}")
+    if skipped:
+        print(f"{DIM}Already on the list: {', '.join(skipped)}{RESET}")
+    if added:
+        refresh_cert()
+        if fl.is_blocking(fl.load_state()):
+            print("Blocking takes effect within a couple of seconds.")
+
+
+def cmd_remove(args):
+    domains = parse_domain_args(args)
+    current = fl.read_blocklist()
+    present = [d for d in domains if d in current]
+    missing = [d for d in domains if d not in current]
+    if missing:
+        print(f"{DIM}Not on the list: {', '.join(missing)}{RESET}")
+    if not present:
+        return
+    if fl.is_blocking(fl.load_state()):
+        require_friction(f"You're about to unblock {', '.join(present)} during a focus session.")
+    text, removed = fl.blocklist_remove(read_blocklist_text(), present)
+    write_blocklist_text(text)
+    print(f"Removed: {', '.join(removed)}")
+    refresh_cert()
+
+
+def cmd_list(_args):
+    domains = fl.read_blocklist()
+    print(f"{DIM}{fl.blocklist_path()}{RESET}")
+    if not domains:
+        print("(empty)")
+    for d in domains:
+        print(f"  {d}")
+
+
+def cmd_edit(_args):
+    if fl.is_blocking(fl.load_state()):
+        require_friction("Editing the blocklist during a session lets you unblock sites. "
+                         "(To add a site, `focus add example.com` needs no waiting.)")
+    path = fl.blocklist_path()
+    subprocess.run(["open", "-t", path])
+    print(f"Opened {path}.\nThe HTTPS certificate is refreshed by the menu bar plugin, "
+          "or run `focus certs` after saving.")
+
+
+def cmd_status(_args):
+    state = fl.load_state()
+    now = time.time()
+    st, h = service_state()
+    print(f"{BOLD}Focus{RESET}")
+
+    svc = {
+        "running": f"{GREEN}running{RESET}" + (f" (pid {h['pid']})" if h else ""),
+        "quit": f"{YELLOW}stopped{RESET} — you quit it. `focus start` to resume.",
+        "down": f"{RED}NOT RESPONDING{RESET} — `focus restart`, or see {fl.LOG_PATH}",
+        "not-installed": f"{YELLOW}not installed{RESET} — run ./install.sh",
+    }[st]
+    print(f"  Service:    {svc}")
+
+    if fl.is_blocking(state, now):
+        until = state.get("until")
+        if until:
+            b = (f"{GREEN}on{RESET} — {fl.format_remaining(until - now)} left "
+                 f"(until {fl.format_clock(until)})")
+        else:
+            b = f"{GREEN}on{RESET} — no end time"
+        if st != "running":
+            b += f" {YELLOW}(but the service isn't running, so nothing is blocked){RESET}"
+    else:
+        b = "off"
+    print(f"  Blocking:   {b}")
+
+    domains = fl.read_blocklist()
+    print(f"  Blocklist:  {len(domains)} domain{'' if len(domains) == 1 else 's'} — {fl.blocklist_path()}")
+    if h and h.get("error"):
+        print(f"  {RED}Error:      {h['error']}{RESET} (see {fl.LOG_PATH})")
+
+    if st == "running":
+        sync = f"{GREEN}in sync{RESET}" if hosts_in_sync(state) else \
+            f"{YELLOW}updating…{RESET} (the service syncs every 2s)"
+    else:
+        sync = f"{YELLOW}contains a Focus block{RESET}" if fl.has_block(hosts_text()) \
+            else "clean"
+    print(f"  /etc/hosts: {sync}")
+
+    if not fl.find_mkcert():
+        cert = f"{YELLOW}mkcert not installed{RESET}"
+    elif fl.cert_is_stale(domains):
+        cert = f"{YELLOW}out of date{RESET} — run `focus certs`"
+    else:
+        cert = f"{GREEN}ok{RESET}"
+    print(f"  HTTPS cert: {cert}")
+
+
+def cmd_quit(_args):
+    if not os.path.exists(fl.PLIST_PATH):
+        die("the Focus service isn't installed")
+    state = fl.load_state()
+    if fl.is_blocking(state):
+        require_friction("Quitting stops the Focus service and ends your session.")
+    fl.save_state(dict(fl.DEFAULT_STATE))
+    print("Stopping the Focus service (needs your password)…")
+    sudo("launchctl", "bootout", f"system/{fl.LABEL}", check=False, quiet=True)
+    sudo("launchctl", "disable", f"system/{fl.LABEL}")
+    if not wait_for(lambda: not fl.has_block(hosts_text()), timeout=6):
+        print("Cleaning leftover entries from /etc/hosts…")
+        clean_hosts_with_sudo()
+        sudo("/usr/bin/dscacheutil", "-flushcache", check=False)
+        sudo("/usr/bin/killall", "-HUP", "mDNSResponder", check=False, quiet=True)
+    if fl.has_block(hosts_text()):
+        die("/etc/hosts still contains a Focus block. Remove it by hand.")
+    print(f"{GREEN}Focus has quit.{RESET} Nothing is blocked, and it stays off after a "
+          "restart.\nRun `focus start` to bring it back.")
+
+
+def clean_hosts_with_sudo():
+    """Remove the managed block using the same careful logic as the daemon
+    (a stray marker never takes the rest of the file with it)."""
+    import tempfile
+    current = hosts_text()
+    cleaned = fl.strip_block(current)
+    if cleaned == current:
+        return
+    fd, tmp = tempfile.mkstemp(prefix="focus-hosts-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(cleaned)
+        # cp into the existing file keeps its owner and permissions.
+        sudo("/bin/cp", tmp, fl.HOSTS_PATH)
+    finally:
+        os.unlink(tmp)
+
+
+def cmd_start(_args):
+    if not os.path.exists(fl.PLIST_PATH):
+        die("the Focus service isn't installed. Run ./install.sh in the Focus repo.")
+    if fl.health():
+        print("The Focus service is already running.")
+        return
+    print("Starting the Focus service (needs your password)…")
+    sudo("launchctl", "enable", f"system/{fl.LABEL}")
+    sudo("launchctl", "bootstrap", "system", fl.PLIST_PATH, check=False, quiet=True)
+    if not wait_for(lambda: fl.health() is not None, timeout=8):
+        sudo("launchctl", "kickstart", "-k", f"system/{fl.LABEL}", check=False, quiet=True)
+        if not wait_for(lambda: fl.health() is not None, timeout=8):
+            die(f"the service didn't come up. See {fl.LOG_PATH}")
+    print(f"{GREEN}Focus service running.{RESET} `focus on` to start blocking.")
+
+
+def cmd_restart(_args):
+    if not os.path.exists(fl.PLIST_PATH):
+        die("the Focus service isn't installed")
+    if fl.launchctl_disabled():
+        die("Focus is quit. Use `focus start`.")
+    sudo("launchctl", "kickstart", "-k", f"system/{fl.LABEL}")
+    if wait_for(lambda: fl.health() is not None, timeout=8):
+        print(f"{GREEN}Focus service restarted.{RESET}")
+    else:
+        die(f"the service didn't come back. See {fl.LOG_PATH}")
+
+
+def cmd_certs(_args):
+    if not refresh_cert(force=True):
+        sys.exit(1)
+
+
+def cmd_uninstall(_args):
+    script = os.path.join(fl.REPO_DIR, "uninstall.sh")
+    os.execv("/bin/bash", ["bash", script])
+
+
+COMMANDS = {
+    "on": cmd_on,
+    "off": cmd_off,
+    "add": cmd_add, "block": cmd_add,
+    "remove": cmd_remove, "rm": cmd_remove, "unblock": cmd_remove,
+    "list": cmd_list, "ls": cmd_list,
+    "edit": cmd_edit,
+    "status": cmd_status,
+    "quit": cmd_quit,
+    "start": cmd_start,
+    "restart": cmd_restart,
+    "certs": cmd_certs,
+    "uninstall": cmd_uninstall,
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd = COMMANDS.get(argv[0])
+    if not cmd:
+        die(f"unknown command {argv[0]!r}. Try `focus help`.")
+    try:
+        cmd(argv[1:])
+    except KeyboardInterrupt:
+        print()
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
