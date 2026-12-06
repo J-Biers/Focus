@@ -189,8 +189,17 @@ sudo -v
 
 if [[ -f "$PLIST" ]] || sudo launchctl print "system/$LABEL" >/dev/null 2>&1; then
   sudo launchctl bootout "system/$LABEL" 2>/dev/null || true
+  # The service cleans /etc/hosts and closes its servers on the way out, which
+  # can take a few seconds. Wait until it's gone and ports 80/443 are free, or
+  # the port check and `launchctl bootstrap` below fail on a re-run.
+  for _ in $(seq 1 60); do
+    if ! sudo launchctl print "system/$LABEL" >/dev/null 2>&1 \
+       && ! sudo lsof -nP -iTCP:80 -iTCP:443 -sTCP:LISTEN >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.25
+  done
   note "stopped the existing Focus service to update it"
-  sleep 1
 fi
 
 if [[ ! -f "$BACKUP" ]]; then
@@ -314,8 +323,14 @@ exec "$PY" "$REPO/menubar/focus_menu.py"
 EOF
     chmod +x "$PLUGIN"
     manifest_set PLUGIN_PATH "$PLUGIN"
-    open -g -a "$(swiftbar_app)" || true
-    open -g "swiftbar://refreshallplugins" 2>/dev/null || true
+    # Launching SwiftBar again while it's running makes it show an
+    # "already running" alert, so only launch it if it isn't; otherwise just
+    # ask it to reload plugins (picks up the rewritten wrapper).
+    if pgrep -xq SwiftBar; then
+      open -g "swiftbar://refreshallplugins" 2>/dev/null || true
+    else
+      open -g -a "$(swiftbar_app)" || true
+    fi
     ok "menu bar plugin: $PLUGIN"
   fi
 else
