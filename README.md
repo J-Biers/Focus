@@ -21,13 +21,13 @@ Run the installer as yourself, not with `sudo`; it asks for your password when i
 The installer:
 
 1. Installs `mkcert` with Homebrew if needed, plus `nss` if Firefox is installed. It then creates and trusts a local certificate authority, or reuses one you already have.
-2. Creates `~/Library/Application Support/Focus/` and issues the block page certificate.
+2. Creates `~/Library/Application Support/Focus/`, sets up your blocklist there (see below) and issues the block page certificate.
 3. Backs up `/etc/hosts` to `/etc/hosts.focus-backup` and checks that ports 80 and 443 are free.
 4. Installs the Focus service. It copies the service files to `/usr/local/libexec/focus/` and registers the `com.focus.blocker` launchd service, which runs as root and starts at boot.
 5. Links `/usr/local/bin/focus` to the `focus` script in this repo.
 6. Optionally installs SwiftBar and adds the 🎯 menu bar plugin.
 
-Re-run `./install.sh` at any time. It updates the install in place, so re-run it after pulling changes to `focusd.py`, `focuslib.py` or `blocked.html`.
+Re-run `./install.sh` at any time. It updates the install in place and never overwrites your blocklist, so re-run it after pulling changes to `focusd.py`, `focuslib.py` or `blocked.html`.
 
 ## Usage
 
@@ -43,7 +43,9 @@ focus list
 focus edit              # open blocklist.txt in a text editor
 ```
 
-The blocklist is [blocklist.txt](blocklist.txt): one domain per line, with `#` comments. Keep it a plain file: the service won't read it through a symlink, and `focus status` shows an error if it's one. A `www.` variant of each domain is blocked automatically. Other subdomains such as `m.` or `old.` need their own line, because `/etc/hosts` has no wildcards.
+Your blocklist is `~/Library/Application Support/Focus/blocklist.txt`: one domain per line, with `#` comments. `focus list` prints its path and `focus edit` opens it. Keep it a plain file: the service won't read it through a symlink, and `focus status` shows an error if it's one. A `www.` variant of each domain is blocked automatically. Other subdomains such as `m.` or `old.` need their own line, because `/etc/hosts` has no wildcards.
+
+The first install creates it from the starter list, [blocklist.default.txt](blocklist.default.txt). Editing the starter list afterwards doesn't change yours. If you installed an older version that kept your list in the repo as `blocklist.txt`, re-running `./install.sh` moves it.
 
 Changes take effect within about 2 seconds, without a restart.
 
@@ -78,8 +80,8 @@ Actions that need friction or your password open a Terminal window.
 ## How it works
 
 ```
-focus CLI / menu bar ──writes──▶ ~/Library/Application Support/Focus/state.json
-                                 blocklist.txt (this repo)
+focus CLI / menu bar ──writes──▶ ~/Library/Application Support/Focus/
+                                   state.json, blocklist.txt
                                         │ read every 2s
                                         ▼
                  focusd.py  (root, launchd: com.focus.blocker)
@@ -115,7 +117,7 @@ There are three levels, from lightest to heaviest:
 - the Focus lines in `/etc/hosts`
 - the `focus` link
 - the menu bar plugin
-- the settings folder
+- the settings folder (it asks whether to keep your blocklist there for a future install; the default is to keep it)
 - the log
 
 It asks before deleting `/etc/hosts.focus-backup`.
@@ -137,7 +139,7 @@ sudo sed -i '' '/# >>> FOCUS BLOCK/,/# <<< FOCUS BLOCK/d' /etc/hosts
 sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
 sudo rm -f /usr/local/bin/focus /var/log/focus.log
 d="$(defaults read com.ameba.SwiftBar PluginDirectory)"; rm -f "${d/#\~/$HOME}/focus.5s.sh"
-rm -rf ~/Library/Application\ Support/Focus
+rm -rf ~/Library/Application\ Support/Focus   # includes your blocklist
 # Only if Focus created your mkcert CA (you didn't use mkcert before):
 mkcert -uninstall && rm -rf "$(mkcert -CAROOT)"
 ```
@@ -159,11 +161,10 @@ If any lines are left between the `FOCUS BLOCK` markers in `/etc/hosts`, delete 
 - **Firefox certificates.** Firefox uses its own certificate store. The installer adds `nss` if Firefox is installed; if you install Firefox later, run `brew install nss && mkcert -install`.
 - **Ports.** The service needs ports 80 and 443 on localhost. A local web server already using them will conflict; `install.sh` checks for this.
 - **Self-imposed limits.** This is a commitment device, not a security boundary, and there are ways around the friction:
-  - Editing `blocklist.txt` or `~/Library/Application Support/Focus/state.json` by hand takes effect within 2 seconds, with no phrase and no `sudo`. That's the cost of not needing `sudo` for everyday commands.
+  - Editing `blocklist.txt` or `state.json` in `~/Library/Application Support/Focus/` by hand takes effect within 2 seconds, with no phrase and no `sudo`. That's the cost of not needing `sudo` for everyday commands.
   - Anyone with admin rights can edit `/etc/hosts` or stop the service.
 
   The friction is there to make you pause, not to stop you.
-- **Privacy-protected folders.** Don't keep the repo in Desktop, Documents, Downloads or iCloud Drive. macOS can stop the root service from reading `blocklist.txt` there. If that happens, `focus status` shows the error.
 - **Root-run code.**
   - The service runs `python3 -I -S` against root-owned copies of its files in `/usr/local/libexec/focus/`, not the files in this repo, so editing the repo can't change what runs as root.
   - It does read files you control: `blocklist.txt`, `state.json` and the certificate. It reads them only if each one is a regular file (not a symlink, folder or pipe), owned by you and under 1 MB. That stops it from being tricked into reading other files as root.
@@ -192,5 +193,6 @@ Logs go to `/var/log/focus.log`.
 | `focusd.py` | root service: syncs `/etc/hosts`, serves the block page |
 | `focuslib.py` | shared helpers (blocklist, hosts block, state, friction, certs, plist) |
 | `blocked.html` | block page template |
-| `swiftbar/focus_menu.py` | menu bar plugin (`install.sh` adds a small `focus.5s.sh` wrapper to SwiftBar's plugin folder) |
+| `blocklist.default.txt` | starter blocklist, copied to your settings folder on first install |
+| `menubar/focus_menu.py` | menu bar plugin (`install.sh` adds a small `focus.5s.sh` wrapper to SwiftBar's plugin folder) |
 | `install.sh`, `uninstall.sh` | setup and teardown |

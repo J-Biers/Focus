@@ -3,3 +3,6 @@ __pycache__/
 *.pem
 *.tmp
 .DS_Store
+# Your personal blocklist lives in ~/Library/Application Support/Focus/;
+# a leftover copy here from older installs shouldn't be committed.
+/blocklist.txt

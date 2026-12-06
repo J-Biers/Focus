@@ -53,7 +53,7 @@ def state_path():
 
 
 def blocklist_path():
-    return os.environ.get("FOCUS_BLOCKLIST", os.path.join(REPO_DIR, "blocklist.txt"))
+    return os.environ.get("FOCUS_BLOCKLIST", os.path.join(data_dir(), "blocklist.txt"))
 
 
 def certs_dir():

@@ -194,7 +194,16 @@ done
 
 # ---- 6. settings and log --------------------------------------------------------
 bold "6. Settings and log"
-if [[ -d "$DATA_DIR" ]]; then rm -rf "$DATA_DIR" && ok "removed $DATA_DIR"; else gone "$DATA_DIR"; fi
+if [[ -d "$DATA_DIR" ]]; then
+  if [[ -f "$DATA_DIR/blocklist.txt" ]] && ask "Keep your blocklist for a future install? ($DATA_DIR/blocklist.txt)" y; then
+    find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name blocklist.txt -exec rm -rf {} + \
+      && ok "removed settings and certificates; kept your blocklist in $DATA_DIR"
+  else
+    rm -rf "$DATA_DIR" && ok "removed $DATA_DIR"
+  fi
+else
+  gone "$DATA_DIR"
+fi
 if [[ -f "$LOG" ]]; then sudo rm -f "$LOG" && ok "removed $LOG"; else gone "$LOG"; fi
 
 # ---- 7. final check --------------------------------------------------------------

@@ -278,6 +278,25 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(data["EnvironmentVariables"]["FOCUS_OWNER_UID"], "501")
 
 
+class TestPaths(unittest.TestCase):
+    def test_blocklist_lives_in_data_dir_by_default(self):
+        env = {k: os.environ.pop(k) for k in ("FOCUS_BLOCKLIST", "FOCUS_DATA_DIR") if k in os.environ}
+        try:
+            os.environ["FOCUS_DATA_DIR"] = "/tmp/focus-data"
+            self.assertEqual(fl.blocklist_path(), "/tmp/focus-data/blocklist.txt")
+            os.environ["FOCUS_BLOCKLIST"] = "/elsewhere/list.txt"
+            self.assertEqual(fl.blocklist_path(), "/elsewhere/list.txt")
+        finally:
+            os.environ.pop("FOCUS_BLOCKLIST", None)
+            os.environ.pop("FOCUS_DATA_DIR", None)
+            os.environ.update(env)
+
+    def test_starter_blocklist_parses(self):
+        path = os.path.join(fl.REPO_DIR, "blocklist.default.txt")
+        with open(path) as f:
+            self.assertIn("youtube.com", fl.parse_blocklist(f.read()))
+
+
 class TestReadUserFile(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

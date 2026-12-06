@@ -1,4 +1,9 @@
-# Focus blocklist: one domain per line. `#` starts a comment.
+# Starter blocklist. install.sh copies this to
+# ~/Library/Application Support/Focus/blocklist.txt the first time it runs;
+# your list lives there (`focus edit` opens it). Editing this file later
+# doesn't change your list.
+#
+# One domain per line. `#` starts a comment.
 # A www. variant is blocked automatically. Other subdomains (m., old., ...)
 # need their own line, because /etc/hosts has no wildcards.
 #
